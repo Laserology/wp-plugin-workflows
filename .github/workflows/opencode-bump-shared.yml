@@ -1,0 +1,142 @@
+name: OpenCode bump (shared)
+
+# Reusable workflow. Call it from a repository's own workflow:
+#
+#   jobs:
+#     opencode:
+#       uses: Laserology/wp-plugin-workflows/.github/workflows/opencode-bump-shared.yml@v1
+#       with:
+#         target: ${{ github.event.inputs.target }}
+#         readme-paths: |
+#           path/to/plugin/readme.txt
+#       secrets: inherit
+#
+# The caller keeps its own workflow_dispatch/issue_comment triggers.
+
+on:
+  workflow_call:
+    inputs:
+      target:
+        description: Target WordPress major.minor. Empty when triggered by a comment.
+        required: false
+        type: string
+        default: ''
+      issue-title:
+        description: Title of the compatibility tracking issue.
+        required: false
+        type: string
+        default: 'WordPress compatibility check'
+      trigger-command:
+        description: Comment command that starts the bump.
+        required: false
+        type: string
+        default: '/oc'
+      plugin-paths:
+        description: Newline-separated plugin directories to install in the test site.
+        required: false
+        type: string
+        default: '.'
+      readme-paths:
+        description: Newline-separated readme.txt paths to update.
+        required: false
+        type: string
+        default: 'readme.txt'
+      test-command:
+        description: Optional project-specific check to run after setting up the environment.
+        required: false
+        type: string
+        default: ''
+      model:
+        description: OpenCode model.
+        required: false
+        type: string
+        default: 'opencode-go/deepseek-v4.1-flash'
+      timeout-minutes:
+        description: OpenCode action timeout in minutes.
+        required: false
+        type: string
+        default: '30'
+    secrets:
+      OPENCODE_API_KEY:
+        required: true
+
+permissions:
+  contents: write
+  issues: write
+  pull-requests: write
+
+concurrency:
+  group: opencode-bump-${{ github.event.issue.number || inputs.target }}
+  cancel-in-progress: false
+
+jobs:
+  opencode:
+    # dispatch runs unconditionally; the comment path needs the trigger command
+    # from a maintainer on the tracking issue.
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (
+        github.event.issue.title == inputs.issue-title &&
+        contains(github.event.comment.body, inputs.trigger-command) &&
+        contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.comment.author_association)
+      )
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: true
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Run OpenCode
+        uses: dceoy/opencode-action@0ff64486494c3134c46df6ce0e51eda4a64e349f  # v0.7.3
+        env:
+          OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
+          GITHUB_TOKEN: ${{ github.token }}
+        with:
+          model: ${{ inputs.model }}
+          use-github-token: true
+          timeout-minutes: ${{ inputs.timeout-minutes }}
+          prompt: |
+            Before anything else, read the AGENTS.md at the repository root and
+            follow it. It describes this project's conventions and how to set up
+            and test the project. If there is no AGENTS.md, say so and proceed
+            with your best judgement.
+
+            Context: the declared WordPress compatibility is behind. The target
+            version is ${{ inputs.target }}. If that is empty, read the open
+            tracking issue titled "${{ inputs.issue-title }}" and take the target
+            version from its body.
+
+            Task:
+
+            1. Stand up a local WordPress environment running the TARGET version,
+               with the plugins in this repository installed. Plugin paths:
+            ${{ inputs.plugin-paths }}
+               Docker and Node are available on the runner. Keep environment
+               config out of the repository -- write it outside the working tree
+               and pass it in -- so it doesn't dirty the diff.
+            2. Activate the plugins and confirm by inspection that they load with
+               no fatal errors, warnings, or notices. Read the actual logs and
+               output. Do not assume it worked because a command exited zero.
+            3. Re-run whatever checks the project defines in AGENTS.md.
+            ${{ inputs.test-command != '' && format('   Also run the project-specific check: `{0}`', inputs.test-command) || '   If no checks are defined, say so explicitly.' }}
+            4. Only after you have observed it working, set `Tested up to` in
+               these files to the target version:
+            ${{ inputs.readme-paths }}
+               Use major.minor only -- e.g. `7.2`, never `7.2.1`. Change nothing
+               else: not `Stable tag`, not `Version`, not the plugin header, not
+               CHANGELOG.md.
+            5. Open a pull request titled "Bump Tested up to to <target version>".
+               If an open pull request for this already exists, update it rather
+               than opening a second one.
+
+            In the PR description, record every command you ran and its result,
+            state exactly what you verified by hand versus what you did not, and
+            report anything that failed. If you could not get the environment
+            running, say so plainly and do not claim compatibility.
+
+            Never state that a version is supported unless you observed the plugin
+            working on it.

@@ -1,0 +1,117 @@
+name: WordPress version watch (shared)
+
+# Reusable workflow. Call it from a repository's own workflow:
+#
+#   jobs:
+#     watch:
+#       uses: Laserology/wp-plugin-workflows/.github/workflows/wp-watch-shared.yml@v1
+#       with:
+#         readme-paths: |
+#           path/to/plugin/readme.txt
+#
+# The caller keeps its own schedule/workflow_dispatch triggers.
+
+on:
+  workflow_call:
+    inputs:
+      issue-title:
+        description: Title of the compatibility tracking issue.
+        required: false
+        type: string
+        default: 'WordPress compatibility check'
+      readme-paths:
+        description: Newline-separated readme.txt paths whose "Tested up to" value should be checked.
+        required: false
+        type: string
+        default: 'readme.txt'
+      bump-workflow:
+        description: Workflow file in the caller repository to dispatch when a bump is needed.
+        required: false
+        type: string
+        default: 'opencode-bump.yml'
+
+permissions:
+  contents: read
+  issues: write
+  actions: write          # required to dispatch the bump workflow
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare Tested up to against latest WordPress
+        id: diff
+        env:
+          README_PATHS: ${{ inputs.readme-paths }}
+        run: |
+          set -euo pipefail
+          latest=$(curl -fsSL https://api.wordpress.org/core/version-check/1.7/ | jq -r '.offers[0].current' | cut -d. -f1,2)
+          tracked=""
+          rows=""
+
+          while IFS= read -r readme; do
+            readme=$(printf '%s' "$readme" | xargs)
+            [ -z "$readme" ] && continue
+
+            if [ ! -f "$readme" ]; then
+              rows="${rows}- \`$readme\`: missing\n"
+              continue
+            fi
+
+            value=$(sed -n 's/^Tested up to:[[:space:]]*//p' "$readme" | tr -d '[:space:]' | cut -d. -f1,2)
+            [ -z "$value" ] && value="0.0"
+            rows="${rows}- \`$readme\`: \`$value\`\n"
+
+            if [ -z "$tracked" ] || [ "$(printf '%s\n%s\n' "$tracked" "$value" | sort -V | head -1)" = "$value" ]; then
+              tracked="$value"
+            fi
+          done <<< "$README_PATHS"
+
+          [ -z "$tracked" ] && tracked="0.0"
+
+          echo "tracked=$tracked latest=$latest"
+          echo "latest=$latest" >> "$GITHUB_OUTPUT"
+
+          # fire only when the latest minor is ahead of the oldest declared value
+          newest=$(printf '%s\n%s\n' "$tracked" "$latest" | sort -V | tail -1)
+          if [ "$newest" != "$tracked" ]; then
+            {
+              printf 'The plugins are tested up to `%s`, but WordPress `%s` is out.\n\n' "$tracked" "$latest"
+              printf 'Readmes checked:\n'
+              printf '%b' "$rows"
+            } > body.txt
+            echo "dirty=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "dirty=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Reconcile tracking issue
+        id: issue
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_TITLE: ${{ inputs.issue-title }}
+        run: |
+          set -euo pipefail
+          num=$(gh issue list --state open --search "in:title $ISSUE_TITLE" --json number --jq '.[0].number // empty')
+          if [ "${{ steps.diff.outputs.dirty }}" = "true" ]; then
+            if [ -n "$num" ]; then
+              gh issue edit "$num" --body "$(cat body.txt)"
+              echo "created=false" >> "$GITHUB_OUTPUT"
+            else
+              gh issue create --title "$ISSUE_TITLE" --body "$(cat body.txt)"
+              echo "created=true" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            if [ -n "$num" ]; then
+              gh issue close "$num" --comment "Tested up to is current again."
+            fi
+            echo "created=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Kick off the bump agent
+        if: steps.issue.outputs.created == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run "${{ inputs.bump-workflow }}" -f target="${{ steps.diff.outputs.latest }}"
