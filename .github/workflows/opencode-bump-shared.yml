@@ -96,7 +96,7 @@ jobs:
           OPENCODE_API_KEY: ${{ secrets.OPENCODE_API_KEY }}
           GITHUB_TOKEN: ${{ github.token }}
         with:
-          runtime: v2
+          runtime: v1
           model: ${{ inputs.model }}
           use-github-token: true
           timeout-minutes: ${{ inputs.timeout-minutes }}
